@@ -9394,6 +9394,8 @@ Change Mode<br>
                                 return
                             self.send_oai_responses_fake_stream(gendat)
                             genparams['_sse_stream_finished'] = True
+                            # the SSE body has no length, so closing the connection is how the client sees it end
+                            self.close_connection = True
                         elif (api_format == 4 or api_format == 7 or api_format == 9) and genparams.get('using_openai_tools', False): #special case, fake streaming for tool calls
                             if genparams.get('_sse_stream_finished', False):
                                 return
