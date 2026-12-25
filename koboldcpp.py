@@ -5046,6 +5046,15 @@ def normalize_openai_tools_input(tools):
             print(f"Dropped unsupported tool: {tool}")
     return normalized
 
+def responses_status_for(finish_reason):
+    """Map a generation finish reason to a Responses API status and incomplete_details.
+    A reply cut off by the token limit is "incomplete", so clients can tell it was truncated."""
+    if finish_reason == "error":
+        return "failed", None
+    if finish_reason == "length":
+        return "incomplete", {"reason": "max_output_tokens"}
+    return "completed", None
+
 def normalize_responses_tools_input(tools):
     """Convert Responses API function tools to Chat Completions format internally."""
     normalized = []
@@ -6968,12 +6977,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif api_format == 8: #oai-responses
             resp_id = f"resp-A{genparams.get('oai_uniqueid', 1)}"
             output_item_id = f"msg_0{genparams.get('oai_uniqueid', 1)}"
+            resp_status, resp_incomplete = responses_status_for(currfinishreason)
             output_items = []
             if recvtxt:    # Add text message if there's content
                 output_items.append({
                     "type": "message",
                     "id": output_item_id,
-                    "status": "completed",
+                    "status": "completed" if resp_status == "completed" else "incomplete",
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": recvtxt, "annotations": [], "logprobs": []}]
                 })
@@ -6981,8 +6991,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 for tc in tool_calls:
                     output_items.append({"type": "function_call", "id": tc.get("id", ""), "call_id": tc.get("id", ""), "name": tc.get("function", {}).get("name", ""), "arguments": tc.get("function", {}).get("arguments", "{}"), "status": "completed"})
             res = self.prepare_basic_responses_body(resp_id,genparams)
-            res["completed_at"] = int(time.time())
-            res["status"] = "completed" if currfinishreason != "error" else "failed"
+            res["completed_at"] = int(time.time()) if resp_status == "completed" else None
+            res["status"] = resp_status
+            res["incomplete_details"] = resp_incomplete
             res["output"] = output_items
             res["usage"] = {"input_tokens": prompttokens, "output_tokens": comptokens, "total_tokens": prompttokens + comptokens, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
         elif api_format == 9:  # Anthropic Format
@@ -7060,6 +7071,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         created_response = copy.deepcopy(response)
         created_response["status"] = "in_progress"
         created_response["completed_at"] = None
+        created_response["incomplete_details"] = None
         created_response["output"] = []
         created_response["usage"] = None
         send_event("response.created", response=created_response)
@@ -7107,7 +7119,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             send_event("response.output_item.done", response_id=response_id,
                        output_index=output_index, item=item)
 
-        send_event("response.completed", response=response)
+        # the terminal event matches the status: response.completed, response.incomplete or response.failed
+        send_event(f"response.{response.get('status', 'completed')}", response=response)
         self.wfile.flush()
 
     async def send_anthropic_sse_event(self, eventname, data):
@@ -7549,20 +7562,25 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         done_event = json.dumps({"type": "response.output_text.done", "item_id": item_id, "output_index": 0, "sequence_number":rseq_num, "content_index": 0, "text": finaltxt})
                                         rseq_num += 1
                                         await self.send_oai_responses_sse_event("response.output_text.done",done_event)
+                                        resp_status, resp_incomplete = responses_status_for(currfinishreason)
+                                        item_status = "completed" if resp_status == "completed" else "incomplete"
                                         # response.output_item.done
-                                        item_done = json.dumps({"type": "response.output_item.done", "output_index": 0, "sequence_number":rseq_num, "item": { "type": "message", "id": item_id, "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": finaltxt, "annotations": [], "logprobs": []}]}})
+                                        item_done = json.dumps({"type": "response.output_item.done", "output_index": 0, "sequence_number":rseq_num, "item": { "type": "message", "id": item_id, "status": item_status, "role": "assistant", "content": [{"type": "output_text", "text": finaltxt, "annotations": [], "logprobs": []}]}})
                                         rseq_num += 1
                                         await self.send_oai_responses_sse_event("response.output_item.done",item_done)
                                         usage_pp = batch_final_result.prompt_tokens if using_batch_stream else handle.get_last_input_count()
                                         usage_gen = current_token
                                         res = self.prepare_basic_responses_body(resp_id,genparams)
-                                        res["completed_at"] = int(time.time())
-                                        res["status"] = "completed" if currfinishreason != "error" else "failed"
-                                        res["output"] = [{"type": "message", "id": item_id, "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": finaltxt, "annotations": [], "logprobs": []}]}]
+                                        res["completed_at"] = int(time.time()) if resp_status == "completed" else None
+                                        res["status"] = resp_status
+                                        res["incomplete_details"] = resp_incomplete
+                                        res["output"] = [{"type": "message", "id": item_id, "status": item_status, "role": "assistant", "content": [{"type": "output_text", "text": finaltxt, "annotations": [], "logprobs": []}]}]
                                         res["usage"] = {"input_tokens": usage_pp,"input_tokens_details":{"cached_tokens":0}, "output_tokens": usage_gen, "output_tokens_details":{"reasoning_tokens":0}, "total_tokens": usage_pp + usage_gen}
-                                        completed_event = json.dumps({"type": "response.completed", "response": res, "sequence_number":rseq_num})
+                                        # the terminal event matches the status: response.completed, response.incomplete or response.failed
+                                        terminal_event = f"response.{resp_status}"
+                                        completed_event = json.dumps({"type": terminal_event, "response": res, "sequence_number":rseq_num})
                                         rseq_num += 1
-                                        await self.send_oai_responses_sse_event("response.completed",completed_event)
+                                        await self.send_oai_responses_sse_event(terminal_event,completed_event)
                             elif api_format == 9: # Anthropic Streaming Format
                                 if anthropic_first_loop:
                                     await self.send_anthropic_sse_event("message_start", json.dumps({"type":"message_start","message":{"type":"message","id":f"msg_A{req_id_suffix}","role":"assistant","model":modelNameToReturn,"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":prompttokens,"output_tokens":0}}}))
